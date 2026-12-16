@@ -18,6 +18,8 @@ var STREAM_HOST = "https://ws.stream.qqmusic.qq.com/";
 var REF_SEARCH = "https://y.qq.com/portal/search.html";
 var REF_BASE = "https://y.qq.com/";
 var REF_LYRIC = "https://y.qq.com/portal/player.html";
+var STAT_WEBREPORT = "https://stat6.y.qq.com/pc/fcgi-bin/cgi_music_webreport.fcg";
+var STAT_SDK = "https://stat6.y.qq.com/sdk/fcgi-bin/sdk.fcg";
 
 // QQ 网页登录固定参数（QQ 互联接入方标识）
 var QQ_APPID = "716027609";
@@ -137,6 +139,21 @@ function cookieHeaderFromSetCookies(setCookies) {
   }).join("; ");
 }
 
+function cookieHeaderFromMap(cookies) {
+  if (!cookies || typeof cookies !== "object") return "";
+  var parts = [];
+  Object.keys(cookies).forEach(function (name) {
+    if (cookies[name]) parts.push(encodeURIComponent(name) + "=" + encodeURIComponent(String(cookies[name])));
+  });
+  return parts.join("; ");
+}
+
+function statGuid(cookies, uin) {
+  var pvid = cookies && cookies.pgv_pvid ? String(cookies.pgv_pvid) : "";
+  if (/^\d+$/.test(pvid)) return pvid;
+  return String((hash33(String(uin || "0")) % 900000000) + 1000000000);
+}
+
 function formEncode(params) {
   return Object.keys(params).map(function (key) {
     return encodeURIComponent(key) + "=" + encodeURIComponent(String(params[key]));
@@ -183,8 +200,15 @@ function httpPostJson(url, body, referer, headers) {
   });
 }
 
+var DESKTOP_COMM = "desktop";
 var WRITE_COMM = "write";
 var ANDROID_COMM = { ct: 11, cv: 14090008, v: 14090008, chid: "10003505", tmeAppID: "qqmusic" };
+
+function inferLoginType(cookies, session) {
+  var key = musicKey(cookies);
+  if (key && key.indexOf("W_X") === 0) return 1;
+  return Number((session && session.loginType) || (cookies && cookies.tmeLoginType) || (cookies && cookies.wxopenid ? 1 : 2));
+}
 
 function musicuOnce(entries, override) {
   return Promise.all([loadCookies(), loadSession()]).then(function (both) {
@@ -193,33 +217,58 @@ function musicuOnce(entries, override) {
     var key = musicKey(cookies);
     var uin = key ? musicUin(cookies) : "0";
     var gtkValue = gtk(key);
+    var loginType = inferLoginType(cookies, session);
     var comm = {
       cv: 4747474, ct: 24, format: "json", inCharset: "utf-8", outCharset: "utf-8",
       notice: 0, platform: "yqq.json", needNewCode: 1, uin: uin,
       g_tk: gtkValue, g_tk_new_20200303: gtkValue
     };
-    if (override === WRITE_COMM) {
+    if (override === DESKTOP_COMM) {
+      comm = {
+        ct: "19",
+        cv: "2276",
+        _channelid: "20",
+        _os_version: "6.2.9200-2",
+        patch: "118",
+        tmeAppID: "qqmusic",
+        guid: statGuid(cookies, uin),
+        uin: uin,
+        format: "json",
+        inCharset: "utf-8",
+        outCharset: "utf-8",
+        notice: 0
+      };
+      if (key) {
+        comm.authst = key;
+        if (loginType) comm.tmeLoginType = loginType;
+        if (cookies.psrf_access_token_expiresAt) comm.psrf_access_token_expiresAt = String(cookies.psrf_access_token_expiresAt);
+        if (cookies.psrf_qqaccess_token) comm.psrf_qqaccess_token = String(cookies.psrf_qqaccess_token);
+        if (cookies.psrf_qqopenid) comm.psrf_qqopenid = String(cookies.psrf_qqopenid);
+      }
+    } else if (override === WRITE_COMM) {
       Object.keys(ANDROID_COMM).forEach(function (k) { comm[k] = ANDROID_COMM[k]; });
       comm.qq = uin;
       comm.needNewCode = 0;
       delete comm.platform;
-    } else if (override) {
-      Object.keys(override).forEach(function (k) { comm[k] = override[k]; });
-    }
-    var loginType = Number(session.loginType || cookies.tmeLoginType || 0);
-    if (key && loginType) {
-      comm.authst = key;
-      comm.tmeLoginType = loginType;
+      if (key) {
+        comm.authst = key;
+        if (loginType) comm.tmeLoginType = loginType;
+      }
+    } else {
+      if (override) {
+        Object.keys(override).forEach(function (k) { comm[k] = override[k]; });
+      }
+      if (key) {
+        comm.authst = key;
+        if (loginType) comm.tmeLoginType = loginType;
+      }
     }
     var body = { comm: comm };
     Object.keys(entries).forEach(function (k) { body[k] = entries[k]; });
     var headers = null;
     if (key) {
-      var parts = [];
-      Object.keys(cookies).forEach(function (name) {
-        if (cookies[name]) parts.push(encodeURIComponent(name) + "=" + encodeURIComponent(String(cookies[name])));
-      });
-      if (parts.length) headers = { "Cookie": parts.join("; ") };
+      var cookieStr = cookieHeaderFromMap(cookies);
+      if (cookieStr) headers = { "Cookie": cookieStr };
     }
     return httpPostJson(MUSICU, body, REF_BASE, headers);
   });
@@ -239,44 +288,62 @@ function needsRefresh(body) {
 
 var refreshing = null;
 var refreshedAt = 0;
+var refreshFailedAt = 0;
 
-function refreshCredential() {
+function refreshCredential(force) {
   var now = Date.now();
   if (refreshing) return refreshing;
-  if (now - refreshedAt < 60000) return Promise.resolve(false);
+  if (!force && now - refreshedAt < 60000) return Promise.resolve(false);
+  if (!force && now - refreshFailedAt < 15000) return Promise.resolve(false);
   refreshing = Promise.all([loadCookies(), loadSession()]).then(function (both) {
     var cookies = both[0], session = both[1] || {};
     var key = musicKey(cookies);
     var uin = musicUin(cookies);
     if (!key || uin === "0") return false;
-    var loginType = Number(session.loginType || cookies.tmeLoginType || 2);
+    var loginType = inferLoginType(cookies, session);
+    var refreshKey = String(session.refreshKey || cookies.refresh_key || "");
     var param = loginType === 1
       ? {
           openid: String(cookies.wxopenid || session.openid || ""),
           refresh_token: String(session.refreshToken || cookies.wxrefresh_token || ""),
           str_musicid: String(uin), musickey: key,
-          unionid: String(session.unionid || cookies.wxunionid || ""), loginMode: 2
+          unionid: String(session.unionid || cookies.wxunionid || ""),
+          refresh_key: refreshKey, loginMode: 2
         }
       : {
-          openid: String(cookies.psrf_qqopenid || ""),
-          access_token: String(cookies.psrf_qqaccess_token || ""),
-          refresh_token: String(cookies.psrf_qqrefresh_token || ""),
-          expired_in: Number(cookies.psrf_access_token_expiresAt || 0),
-          musicid: Number(uin), musickey: key, loginMode: 2
+          openid: String(cookies.psrf_qqopenid || session.openid || ""),
+          access_token: String(cookies.psrf_qqaccess_token || session.accessToken || ""),
+          refresh_token: String(cookies.psrf_qqrefresh_token || session.refreshToken || ""),
+          expired_in: Number(cookies.psrf_access_token_expiresAt || session.expiredAt || 0),
+          musicid: Number(uin), musickey: key,
+          refresh_key: refreshKey, loginMode: 2
         };
+    var gtkValue = gtk(key);
     var comm = {
       format: "json", inCharset: "utf-8", outCharset: "utf-8", notice: 0,
-      tmeLoginType: loginType
+      tmeLoginType: loginType, uin: uin, qq: uin, authst: key,
+      g_tk: gtkValue, g_tk_new_20200303: gtkValue
     };
+    // Never renew with missing OAuth/refresh material: the server answers an empty
+    // login with a brand-new anonymous account, which replaced the real one.
+    var hasMaterial = loginType === 1
+      ? !!(param.refresh_key || (param.openid && param.refresh_token))
+      : !!(param.refresh_key || (param.openid && (param.access_token || param.refresh_token)));
+    if (!hasMaterial) return false;
     Object.keys(ANDROID_COMM).forEach(function (k) { comm[k] = ANDROID_COMM[k]; });
+    var cookieStr = cookieHeaderFromMap(cookies);
+    var headers = cookieStr ? { "Cookie": cookieStr } : null;
     return httpPostJson(MUSICU, {
       comm: comm,
       req: { module: "music.login.LoginServer", method: "Login", param: param }
-    }, REF_BASE).then(function (body) {
-      var data = (body.req || {}).data || {};
+    }, REF_BASE, headers).then(function (body) {
+      var reqNode = body && body.req || {};
+      var data = reqNode.data || {};
       var fresh = String(data.musickey || "");
       if (!fresh) return false;
       var id = String(data.musicid || data.str_musicid || uin);
+      // Refuse a renewal that belongs to a different account.
+      if (id !== String(uin)) return false;
       var updated = {};
       Object.keys(cookies).forEach(function (k) { updated[k] = cookies[k]; });
       updated.musickey = fresh;
@@ -284,16 +351,40 @@ function refreshCredential() {
       updated.qqmusic_key = fresh;
       updated.uin = id;
       updated.musicid = id;
-      if (data.refresh_token) updated.psrf_qqrefresh_token = String(data.refresh_token);
-      if (data.access_token) updated.psrf_qqaccess_token = String(data.access_token);
-      if (data.expired_at) updated.psrf_access_token_expiresAt = String(data.expired_at);
+      updated.tmeLoginType = String(loginType);
+      if (loginType === 1) {
+        if (data.openid) updated.wxopenid = String(data.openid);
+        if (data.refresh_token) updated.wxrefresh_token = String(data.refresh_token);
+        if (data.unionid) updated.wxunionid = String(data.unionid);
+      } else {
+        if (data.openid) updated.psrf_qqopenid = String(data.openid);
+        if (data.refresh_token) updated.psrf_qqrefresh_token = String(data.refresh_token);
+        if (data.access_token) updated.psrf_qqaccess_token = String(data.access_token);
+        if (data.expired_at) updated.psrf_access_token_expiresAt = String(data.expired_at);
+      }
+      if (data.refresh_key) updated.refresh_key = String(data.refresh_key);
       if (data.musickeyCreateTime) updated.psrf_musickey_createtime = String(data.musickeyCreateTime);
+      else updated.psrf_musickey_createtime = String(Math.floor(Date.now() / 1000));
+      var nextSession = {};
+      Object.keys(session).forEach(function (k) { nextSession[k] = session[k]; });
+      nextSession.loginType = loginType;
+      if (data.openid) nextSession.openid = String(data.openid);
+      if (data.access_token) nextSession.accessToken = String(data.access_token);
+      if (data.refresh_token) nextSession.refreshToken = String(data.refresh_token);
+      if (data.refresh_key) nextSession.refreshKey = String(data.refresh_key);
+      if (data.expired_at) nextSession.expiredAt = Number(data.expired_at);
+      if (data.keyExpiresIn) nextSession.keyExpiresIn = Number(data.keyExpiresIn);
+      if (data.needRefreshKeyIn) nextSession.needRefreshKeyIn = Number(data.needRefreshKeyIn);
       return call("credentials.put", { key: "cookies", value: JSON.stringify(updated) })
+        .then(function () { return saveSession(nextSession); })
         .then(function () { return true; });
     });
-  }).catch(function () { return false; }).then(function (ok) {
+  }).catch(function () {
+    return false;
+  }).then(function (ok) {
     refreshing = null;
-    refreshedAt = Date.now();
+    if (ok) refreshedAt = Date.now();
+    else refreshFailedAt = Date.now();
     return ok;
   });
   return refreshing;
@@ -320,10 +411,17 @@ function artistsOf(list) {
 }
 
 var numericIds = {};
+var albumNumericIds = {};
+var mediaMidCache = {};
 var songCache = {};
 
 function rememberNumericId(mid, id) {
   if (mid && id) numericIds[String(mid)] = Number(id);
+}
+
+function rememberAlbumNumericId(mid, albumId) {
+  var num = Number(albumId || 0);
+  if (mid && num > 0) albumNumericIds[String(mid)] = num;
 }
 
 function photoUrl(prefix, id, size) {
@@ -337,6 +435,9 @@ function songDto(raw) {
   var album = raw.album || {};
   var mid = raw.songmid || raw.mid || "";
   rememberNumericId(mid, raw.songid || raw.id);
+  rememberAlbumNumericId(mid, album.id || raw.albumid);
+  var rawMediaMid = (raw.file && raw.file.media_mid) || raw.strMediaMid || "";
+  if (mid && rawMediaMid) mediaMidCache[String(mid)] = String(rawMediaMid);
   var albumMid = String(album.mid || raw.albummid || "");
   var albumName = String(album.name || raw.albumname || "");
   var artworkId = album.pmid || albumMid;
@@ -750,6 +851,33 @@ function artistDetails(args) {
   });
 }
 
+function artistSongs(args) {
+  args = args || {};
+  var mid = String(args.id || "");
+  if (!mid) throw new Error("缺少歌手 ID");
+  var begin = parseInt(args.cursor, 10);
+  if (isNaN(begin) || begin < 0) begin = 0;
+  var limit = clampNumber(Number(args.limit || 100), 1, 100);
+  return musicu({
+    songs: {
+      module: "musichall.song_list_server",
+      method: "GetSingerSongList",
+      param: { singerMid: mid, begin: begin, num: limit, order: 1 }
+    }
+  }).then(function (body) {
+    var songData = body.songs && body.songs.data || {};
+    var rawList = songData.songList || [];
+    var items = songsOf(rawList, function (row) { return (row || {}).songInfo; });
+    var totalNum = Number(songData.totalNum || 0);
+    var nextOffset = begin + rawList.length;
+    var hasMore = rawList.length > 0 && (totalNum > 0 ? nextOffset < totalNum : rawList.length >= limit);
+    return {
+      items: items,
+      nextCursor: hasMore ? String(nextOffset) : ""
+    };
+  });
+}
+
 function albumDetails(args) {
   var mid = String(args.id || "");
   if (!mid) throw new Error("缺少专辑 ID");
@@ -995,32 +1123,266 @@ function resolveSong(mid) {
   }, function () { return null; });
 }
 
-function scrobble(args) {
-  var mid = String(args.id || "");
-  if (!mid) return true;
-  return resolveSong(mid).then(function (song) {
-    if (!song) return true;
-    return call("storage.get", { key: "recent" }).then(function (raw) {
-      var list = [];
-      try { list = JSON.parse(raw || "[]"); } catch (_) { list = []; }
-      var out = [song];
-      for (var i = 0; i < list.length; i++) {
-        var item = list[i] || {};
-        if (String(item.id || "") && String(item.id) !== mid) out.push(item);
-        if (out.length >= 100) break;
-      }
-      return call("storage.put", { key: "recent", value: JSON.stringify(out) });
+function reportPlayRecently(songId, albumId, nowSec) {
+  var entry = {
+    id: String(songId),
+    type: 2,
+    lastTime: nowSec,
+    listenCnt: 1
+  };
+  if (Number(albumId || 0) > 0) {
+    entry.auxillaryID = String(albumId);
+  }
+  var payload = {
+    req: {
+      module: "music.musicasset.PlayRecentlyWrite",
+      method: "ReportPlayRecentlyInfo",
+      param: { data: [entry] }
+    }
+  };
+  return musicu(payload, DESKTOP_COMM).then(function (body) {
+    var req = (body && body.req) || {};
+    var data = req.data || {};
+    var code = Number(req.code !== undefined ? req.code : -1);
+    var ret = Number(data.ret || 0);
+    var dataCode = Number(data.code || 0);
+    if (code === 0 && ret === 0 && dataCode === 0) {
+      return { mode: "desktop", code: 0, ret: ret };
+    }
+    return musicu(payload, WRITE_COMM).then(function (body2) {
+      var req2 = (body2 && body2.req) || {};
+      var data2 = req2.data || {};
+      return {
+        mode: "android",
+        firstCode: code,
+        firstRet: ret,
+        firstDataCode: dataCode,
+        code: Number(req2.code !== undefined ? req2.code : -1),
+        ret: Number(data2.ret || 0),
+        dataCode: Number(data2.code || 0)
+      };
     });
-  }).then(function () { return true; }, function () { return true; });
+  });
+}
+
+function reportListenDuration(cookies, uin, songId, playSeconds, nowSec) {
+  var query = formEncode({
+    Count: "1",
+    Fqq: uin,
+    Fguid: statGuid(cookies, uin),
+    Ffromtag1: "10050",
+    Ffromtag2: String(songId),
+    Fsong_id: String(songId),
+    Fplay_time: String(playSeconds),
+    Fstart_time: String(Math.max(0, nowSec - playSeconds)),
+    Ftype: "3",
+    Fversion: "1",
+    Fid1: "0"
+  });
+  return httpRaw("GET", STAT_WEBREPORT + "?" + query, {
+    ua: UA_PC,
+    referer: REF_BASE,
+    cookie: cookieHeaderFromMap(cookies),
+    timeoutMs: 10000
+  }).then(function (r) {
+    return { status: Number((r && r.status) || 0) };
+  });
+}
+
+function reportPlaySdk(cookies, uin, songId, nowSec) {
+  var suffix = String(Math.floor(100000000 + Math.random() * 900000000));
+  var payload = {
+    common: {
+      _appid: "qqmusic",
+      _uid: String(uin),
+      _platform: 11,
+      _account_source: "0",
+      _channelid: "",
+      _os: "pc",
+      _app: "pc",
+      _opertime: nowSec,
+      _network_type: ""
+    },
+    items: [{
+      cmd: "25",
+      int1: 3,
+      str1: "",
+      int2: Number(songId),
+      str2: "PC",
+      int3: 0,
+      str3: "other",
+      int4: 0,
+      str5: "",
+      str6: String(Date.now()) + suffix,
+      str7: "",
+      str8: "",
+      str9: "",
+      str10: ""
+    }]
+  };
+  return httpRaw("POST", STAT_SDK, {
+    ua: UA_PC,
+    referer: REF_BASE,
+    cookie: cookieHeaderFromMap(cookies),
+    contentType: "application/json",
+    body: JSON.stringify(payload),
+    timeoutMs: 10000
+  }).then(function (r) {
+    return { status: Number((r && r.status) || 0) };
+  });
+}
+
+var lastRecentReportAt = {};
+
+function scrobble(args) {
+  args = args || {};
+  var mid = String(args.id || "");
+  if (!mid) return Promise.resolve({ ok: true, skipped: "empty_id" });
+  var playedMs = Number(args.playedMs || 0);
+  var durationMs = Number(args.durationMs || 0);
+  var completed = !!args.completed;
+  var isStartPhase = playedMs <= 0 && !completed;
+  var playSeconds = Math.floor(playedMs / 1000);
+  if (completed && playSeconds <= 0 && durationMs >= 1000) {
+    playSeconds = Math.floor(durationMs / 1000);
+  }
+  if (durationMs > 0) {
+    var maxSec = Math.ceil(durationMs / 1000);
+    if (playSeconds > maxSec) playSeconds = maxSec;
+  }
+  return resolveSong(mid).then(function (song) {
+    var localTask = (isStartPhase || !lastRecentReportAt[mid]) && song
+      ? call("storage.get", { key: "recent" }).then(function (raw) {
+          var list = [];
+          try { list = JSON.parse(raw || "[]"); } catch (_) { list = []; }
+          var out = [song];
+          for (var i = 0; i < list.length; i++) {
+            var item = list[i] || {};
+            if (String(item.id || "") && String(item.id) !== mid) out.push(item);
+            if (out.length >= 100) break;
+          }
+          return call("storage.put", { key: "recent", value: JSON.stringify(out) });
+        }).catch(function () { return null; })
+      : Promise.resolve(null);
+
+    var cloudTask = loadCookies().then(function (cookies) {
+      var key = musicKey(cookies);
+      var uin = musicUin(cookies);
+      if (!key || uin === "0") return { ok: true, skipped: "not_logged_in" };
+      return ensureSongMeta(mid).then(function (meta) {
+        var nowMs = Date.now();
+        var nowSec = Math.floor(nowMs / 1000);
+        if (isStartPhase) {
+          lastRecentReportAt[mid] = nowMs;
+          return reportPlayRecently(meta.songId, meta.albumId, nowSec).catch(function (e) {
+            return { err: String(e && e.message || e) };
+          }).then(function (recentRes) {
+            return {
+              ok: true,
+              phase: "start",
+              uin: uin,
+              songId: meta.songId,
+              recent: recentRes
+            };
+          });
+        }
+        var shouldReportRecent = !lastRecentReportAt[mid] || (nowMs - lastRecentReportAt[mid]) > 60000;
+        var recentJob = shouldReportRecent
+          ? (lastRecentReportAt[mid] = nowMs, reportPlayRecently(meta.songId, meta.albumId, nowSec).catch(function (e) {
+              return { err: String(e && e.message || e) };
+            }))
+          : Promise.resolve({ skipped: "reported_at_start" });
+        var sdkJob = reportPlaySdk(cookies, uin, meta.songId, nowSec).catch(function (e) {
+          return { err: String(e && e.message || e) };
+        });
+        var durationJob = playSeconds > 0
+          ? reportListenDuration(cookies, uin, meta.songId, playSeconds, nowSec).catch(function (e) {
+              return { err: String(e && e.message || e) };
+            })
+          : Promise.resolve({ skipped: "zero_seconds" });
+        return Promise.all([recentJob, sdkJob, durationJob]).then(function (res) {
+          return {
+            ok: true,
+            phase: "end",
+            uin: uin,
+            songId: meta.songId,
+            albumId: meta.albumId,
+            playSeconds: playSeconds,
+            recent: res[0],
+            sdk: res[1],
+            duration: res[2]
+          };
+        });
+      });
+    }).catch(function (e) {
+      return { ok: false, err: String(e && e.message || e) };
+    });
+
+    return Promise.all([localTask, cloudTask]).then(function (both) {
+      return both[1] || { ok: true };
+    });
+  }).then(function (summary) { return summary || { ok: true }; }, function (e) {
+    return { ok: false, err: String(e && e.message || e) };
+  });
 }
 
 function recent(args) {
   var limit = clampNumber(Number(args && args.limit || 100), 1, 500);
-  return call("storage.get", { key: "recent" }).then(function (raw) {
+  var localTask = call("storage.get", { key: "recent" }).then(function (raw) {
     var list = [];
     try { list = JSON.parse(raw || "[]"); } catch (_) { list = []; }
-    return list.slice(0, limit);
+    return list;
   }, function () { return []; });
+
+  var queryRecent = function (commMode) {
+    return musicu({
+      req: {
+        module: "music.musicasset.PlayRecentlyRead",
+        method: "GetPlayRecentlyInfo",
+        param: { type: 2, updateTime: 0, requestCnt: Math.min(500, limit) }
+      }
+    }, commMode).then(function (body) {
+      var node = (body && body.req) || {};
+      var data = node.data || {};
+      var inner = data.data || {};
+      var rawList = inner.songList || data.songList || [];
+      return songsOf(rawList, function (entry) { return (entry || {}).track || entry; });
+    });
+  };
+
+  var cloudTask = requireUin().then(function (uin) {
+    if (!uin) return [];
+    return queryRecent(DESKTOP_COMM).then(function (list) {
+      return list.length ? list : queryRecent(null);
+    }, function () {
+      return queryRecent(null);
+    });
+  }, function () { return []; }).catch(function () { return []; });
+
+  return Promise.all([cloudTask, localTask]).then(function (both) {
+    var cloud = both[0] || [];
+    var local = both[1] || [];
+    var seen = {};
+    var merged = [];
+    var i, item, id;
+    for (i = 0; i < cloud.length && merged.length < limit; i++) {
+      item = cloud[i];
+      id = String((item && item.id) || "");
+      if (id && !seen[id]) {
+        seen[id] = true;
+        merged.push(item);
+      }
+    }
+    for (i = 0; i < local.length && merged.length < limit; i++) {
+      item = local[i];
+      id = String((item && item.id) || "");
+      if (id && !seen[id]) {
+        seen[id] = true;
+        merged.push(item);
+      }
+    }
+    return merged;
+  });
 }
 
 function heartRecommendation(args) {
@@ -1144,6 +1506,20 @@ function songNumericId(mid) {
   if (numericIds[key]) return Promise.resolve(numericIds[key]);
   return songDetails({ ids: [key] }).then(function () {
     if (numericIds[key]) return numericIds[key];
+    throw new Error("无法解析歌曲编号");
+  });
+}
+
+function ensureSongMeta(mid) {
+  var key = String(mid || "");
+  if (!key) return Promise.reject(new Error("缺少歌曲 ID"));
+  if (numericIds[key]) {
+    return Promise.resolve({ songId: numericIds[key], albumId: albumNumericIds[key] || 0 });
+  }
+  return songDetails({ ids: [key] }).then(function () {
+    if (numericIds[key]) {
+      return { songId: numericIds[key], albumId: albumNumericIds[key] || 0 };
+    }
     throw new Error("无法解析歌曲编号");
   });
 }
@@ -1532,24 +1908,89 @@ function playlistReorder(args) {
 // ---- 播放地址与歌词 --------------------------------------------------------
 
 function streamFilenames(mid, quality) {
-  var m500 = "M500" + mid + mid + ".mp3";
-  var m800 = "M800" + mid + mid + ".mp3";
-  var f000 = "F000" + mid + mid + ".flac";
+  var mediaMid = mediaMidCache[mid] || "";
+  var targets = [];
+  if (mediaMid && mediaMid !== mid) targets.push(mediaMid);
+  targets.push(mid);
   var q = String(quality || "exhigh");
-  if (q === "standard") return [m500, m800];
-  if (q === "lossless" || q === "hires") return [f000, m800, m500];
-  return [m800, m500];
+  var out = [];
+  function pushUnique(name) {
+    if (out.indexOf(name) < 0) out.push(name);
+  }
+  for (var i = 0; i < targets.length; i++) {
+    var t = targets[i];
+    var m500 = "M500" + t + t + ".mp3";
+    var m800 = "M800" + t + t + ".mp3";
+    var f000 = "F000" + t + t + ".flac";
+    var c400 = "C400" + t + ".m4a";
+    if (q === "standard") {
+      pushUnique(m500);
+      pushUnique(c400);
+      pushUnique(m800);
+    } else if (q === "lossless" || q === "hires") {
+      pushUnique(f000);
+      pushUnique(m800);
+      pushUnique(m500);
+      pushUnique(c400);
+    } else {
+      pushUnique(m800);
+      pushUnique(m500);
+      pushUnique(c400);
+    }
+  }
+  return out;
 }
 
 function streamMime(filename) {
-  return String(filename || "").indexOf("F000") === 0 ? "audio/flac" : "audio/mpeg";
+  var name = String(filename || "");
+  if (name.indexOf("F000") === 0) return "audio/flac";
+  if (name.indexOf("C400") === 0 || name.indexOf(".m4a") > 0) return "audio/mp4";
+  return "audio/mpeg";
+}
+
+function pickStreamHost(sipList) {
+  if (Array.isArray(sipList)) {
+    for (var i = 0; i < sipList.length; i++) {
+      var raw = String(sipList[i] || "").trim();
+      if (!raw) continue;
+      var normalized = raw.replace(/^http:\/\//i, "https://");
+      if (/^https:\/\/[a-z0-9.-]+\.stream\.qqmusic\.qq\.com\/?$/i.test(normalized)) {
+        return normalized.charAt(normalized.length - 1) === "/" ? normalized : (normalized + "/");
+      }
+    }
+  }
+  return STREAM_HOST;
 }
 
 function resolveStream(args) {
-  var mid = String(args.id || "");
-  if (!mid) throw new Error("缺少歌曲 ID");
+  // A stale musickey makes vkey answer with empty purls instead of an auth
+  // error, so renew the key up front when it is old and once more on a miss.
+  return ensureFreshKey().then(function () {
+    return resolveStreamOnce(args);
+  }).then(null, function (error) {
+    if (!error || !error.staleKey) throw error;
+    return refreshCredential(true).then(function (ok) {
+      if (!ok) throw error;
+      return resolveStreamOnce(args);
+    });
+  });
+}
+
+function ensureFreshKey() {
+  return Promise.all([loadCookies(), loadSession()]).then(function (both) {
+    var cookies = both[0], session = both[1] || {};
+    if (!musicKey(cookies)) return false;
+    var created = Number(cookies.psrf_musickey_createtime || 0);
+    var nowSec = Math.floor(Date.now() / 1000);
+    var refreshWindow = Number(session.needRefreshKeyIn || session.keyExpiresIn || 0);
+    var threshold = refreshWindow > 0 ? Math.min(refreshWindow, 6 * 3600) : 6 * 3600;
+    var stale = created > 0 ? (nowSec - created > threshold) : false;
+    return stale ? refreshCredential(false) : false;
+  }).then(null, function () { return false; });
+}
+
+function fetchVkeyBody(mid, filenames, override) {
   var guid = String(Math.floor(1000000000 + Math.random() * 9000000000));
-  var filenames = streamFilenames(mid, args.quality);
   var songmid = [];
   var songtype = [];
   for (var n = 0; n < filenames.length; n++) {
@@ -1564,34 +2005,47 @@ function resolveStream(args) {
         method: "UrlGetVkey",
         param: {
           guid: guid, songmid: songmid, songtype: songtype,
-          uin: uin, loginflag: 1, platform: "20", filename: filenames
+          uin: uin, loginflag: 1, platform: "20", filename: filenames, ctx: 0
         }
       }
-    });
-  }).then(function (body) {
-    var data = body.req_1 && body.req_1.data || {};
-    var infos = data.midurlinfo || [];
-    var found = null;
-    for (var i = 0; i < filenames.length && !found; i++) {
-      for (var j = 0; j < infos.length; j++) {
-        var info = infos[j] || {};
-        if (String(info.filename) === filenames[i] && info.purl) {
-          found = { filename: filenames[i], purl: info.purl };
-          break;
-        }
-      }
-    }
-    if (!found) {
-      for (var k = 0; k < infos.length; k++) {
-        if (infos[k] && infos[k].purl) {
-          found = { filename: infos[k].filename || filenames[0], purl: infos[k].purl };
-          break;
-        }
+    }, override);
+  });
+}
+
+function extractPlayableFromVkey(body, filenames) {
+  var data = body && body.req_1 && body.req_1.data || {};
+  var infos = data.midurlinfo || [];
+  var host = pickStreamHost(data.sip);
+  for (var i = 0; i < filenames.length; i++) {
+    for (var j = 0; j < infos.length; j++) {
+      var info = infos[j] || {};
+      if (String(info.filename) === filenames[i] && info.purl) {
+        return { filename: filenames[i], purl: info.purl, host: host };
       }
     }
+  }
+  for (var k = 0; k < infos.length; k++) {
+    if (infos[k] && infos[k].purl) {
+      return { filename: infos[k].filename || filenames[0], purl: infos[k].purl, host: host };
+    }
+  }
+  return null;
+}
+
+function resolveStreamOnce(args) {
+  var mid = String(args.id || "");
+  if (!mid) throw new Error("缺少歌曲 ID");
+  var filenames = streamFilenames(mid, args.quality);
+  return fetchVkeyBody(mid, filenames, null).then(function (body) {
+    var found = extractPlayableFromVkey(body, filenames);
+    if (found) return found;
+    return fetchVkeyBody(mid, filenames, WRITE_COMM).then(function (altBody) {
+      return extractPlayableFromVkey(altBody, filenames);
+    }, function () { return null; });
+  }).then(function (found) {
     if (found) {
       return {
-        url: STREAM_HOST + found.purl,
+        url: found.host + found.purl,
         headers: {},
         mimeType: streamMime(found.filename),
         expiresAtMs: Date.now() + 15 * 60 * 1000,
@@ -1600,9 +2054,12 @@ function resolveStream(args) {
       };
     }
     return loadCookies().then(function (cookies) {
-      throw new Error(musicKey(cookies)
+      var hasKey = !!musicKey(cookies);
+      var failure = new Error(hasKey
         ? "歌曲暂无可用播放地址（可能是 VIP 歌曲或无版权）"
         : "需要登录：请到 设置 → 音源插件 → QQ音乐 登录后播放");
+      failure.staleKey = hasKey;
+      throw failure;
     });
   }, function (error) {
     var text = error && error.message ? String(error.message) : String(error || "");
@@ -1773,11 +2230,24 @@ function qqExchangeCode(code) {
     var id = String(data.musicid || data.str_musicid || data.uin || "");
     if (!key || !id) throw new Error("QQ 登录未返回有效凭据");
     var cookies = {
-      uin: id, musicid: id, musickey: key, qqmusic_key: key, qm_keyst: key
+      uin: id, musicid: id, musickey: key, qqmusic_key: key, qm_keyst: key,
+      psrf_musickey_createtime: String(data.musickeyCreateTime || Math.floor(Date.now() / 1000))
     };
+    // Keep the OAuth/refresh material musickey renewal needs (refreshCredential).
+    if (data.openid) cookies.psrf_qqopenid = String(data.openid);
+    if (data.access_token) cookies.psrf_qqaccess_token = String(data.access_token);
+    if (data.refresh_token) cookies.psrf_qqrefresh_token = String(data.refresh_token);
+    if (data.refresh_key) cookies.refresh_key = String(data.refresh_key);
+    if (data.expired_at) cookies.psrf_access_token_expiresAt = String(data.expired_at);
     var session = {
-      loginType: Number(data.loginType || 2),
+      loginType: Number(data.loginType || (key.indexOf("W_X") === 0 ? 1 : 2)),
+      openid: String(data.openid || ""),
+      accessToken: String(data.access_token || ""),
       refreshToken: String(data.refresh_token || ""),
+      refreshKey: String(data.refresh_key || ""),
+      expiredAt: Number(data.expired_at || 0),
+      keyExpiresIn: Number(data.keyExpiresIn || 0),
+      needRefreshKeyIn: Number(data.needRefreshKeyIn || 0),
       unionid: String(data.unionid || ""),
       nick: String(data.nick || data.nickname || ""),
       logo: String(data.logo || data.headurl || "")
@@ -1794,14 +2264,110 @@ function qqExchangeCode(code) {
   });
 }
 
+function wxBeginChallenge() {
+  var query = formEncode({
+    appid: "wx48db31d50e334801",
+    redirect_uri: "https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/",
+    response_type: "code",
+    scope: "snsapi_login",
+    state: "STATE",
+    href: "https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect"
+  });
+  return httpRaw("GET", "https://open.weixin.qq.com/connect/qrconnect?" + query, { referer: REF_BASE })
+    .then(function (resp) {
+      if (resp.status < 200 || resp.status >= 300) {
+        throw new Error("获取微信登录页失败: HTTP " + resp.status);
+      }
+      var match = /uuid=([^"&]+)/.exec(String(resp.body || ""));
+      if (!match) throw new Error("未能获取微信二维码 uuid");
+      var uuid = match[1];
+      return {
+        id: "wx:" + uuid,
+        methodId: "wxqr",
+        status: "waiting",
+        qrContent: "https://open.weixin.qq.com/connect/confirm?uuid=" + uuid,
+        expiresAtMs: Date.now() + 5 * 60 * 1000
+      };
+    });
+}
+
+function wxPollOnce(uuid) {
+  var query = formEncode({ uuid: uuid, _: Date.now() });
+  return httpRaw("GET", "https://lp.open.weixin.qq.com/connect/l/qrconnect?" + query, {
+    referer: "https://open.weixin.qq.com/",
+    timeoutMs: 25000
+  }).then(function (resp) {
+    var match = /window\.wx_errcode=(\d+);window\.wx_code='([^']*)'/.exec(String(resp.body || ""));
+    if (!match) return { status: "waiting" };
+    switch (match[1]) {
+      case "405": return { status: "success", code: match[2] || "" };
+      case "404": return { status: "scanned" };
+      case "402": return { status: "expired" };
+      case "403": return { status: "failed", message: "已在手机上取消登录" };
+      default: return { status: "waiting" };
+    }
+  }, function () {
+    return { status: "waiting" };
+  });
+}
+
+function wxExchangeCode(code) {
+  return httpPostJson(MUSICU, {
+    comm: { tmeLoginType: 1, format: "json", inCharset: "utf-8", outCharset: "utf-8" },
+    req_1: {
+      module: "music.login.LoginServer",
+      method: "Login",
+      param: { code: code, strAppid: "wx48db31d50e334801" }
+    }
+  }, REF_BASE).then(function (body) {
+    var data = body.req_1 && body.req_1.data || {};
+    var key = String(data.musickey || "");
+    var id = String(data.str_musicid || data.musicid || data.uin || "");
+    if (!key || !id) throw new Error("微信登录未返回有效凭据");
+    var cookies = {
+      uin: id, musicid: id, wxuin: id,
+      musickey: key, qqmusic_key: key, qm_keyst: key,
+      tmeLoginType: "1",
+      psrf_musickey_createtime: String(data.musickeyCreateTime || Math.floor(Date.now() / 1000))
+    };
+    if (data.openid) cookies.wxopenid = String(data.openid);
+    if (data.refresh_token) cookies.wxrefresh_token = String(data.refresh_token);
+    if (data.unionid) cookies.wxunionid = String(data.unionid);
+    if (data.refresh_key) cookies.refresh_key = String(data.refresh_key);
+    var session = {
+      loginType: 1,
+      openid: String(data.openid || ""),
+      refreshToken: String(data.refresh_token || ""),
+      refreshKey: String(data.refresh_key || ""),
+      unionid: String(data.unionid || ""),
+      keyExpiresIn: Number(data.keyExpiresIn || 0),
+      needRefreshKeyIn: Number(data.needRefreshKeyIn || 0),
+      nick: String(data.nick || data.nickname || ""),
+      logo: String(data.logo || data.headurl || "")
+    };
+    return call("credentials.put", { key: "cookies", value: JSON.stringify(cookies) })
+      .then(function () { return saveSession(session); })
+      .then(function () {
+        return {
+          loggedIn: true, id: id,
+          displayName: session.nick || ("微信 " + id),
+          avatarUrl: session.logo, membershipTier: 0, level: 0, signature: ""
+        };
+      });
+  });
+}
+
 function login(args) {
   switch (args.operation) {
     case "methods":
       return [{
-        id: "qqqr", type: "qr", label: "QQ 扫码",
-        instructions: "打开手机 QQ，「扫一扫」这个二维码即可登录。"
+        id: "wxqr", type: "qr", label: "微信扫码",
+        instructions: "打开手机微信，「扫一扫」这个二维码即可登录（支持自动续期）。"
       }, {
-        id: "web", type: "web", label: "QQ / 微信登录",
+        id: "qqqr", type: "qr", label: "QQ 扫码",
+        instructions: "打开手机 QQ，「扫一扫」这个二维码即可登录（支持自动续期）。"
+      }, {
+        id: "web", type: "web", label: "QQ / 微信网页登录",
         instructions: "打开 QQ 音乐官方登录页，用 QQ 或微信登录后自动返回。",
         webUrl: "https://y.qq.com/portal/profile.html",
         cookieUrl: "https://y.qq.com",
@@ -1812,11 +2378,39 @@ function login(args) {
         credentialLabel: "QQ 音乐 Cookie"
       }];
     case "begin":
-      if (args.methodId !== "qqqr") throw new Error("该登录方式不需要创建挑战");
-      return qqBeginChallenge();
+      if (args.methodId === "wxqr") return wxBeginChallenge();
+      if (args.methodId === "qqqr") return qqBeginChallenge();
+      throw new Error("该登录方式不需要创建挑战");
     case "poll": {
-      var qrsig = String(args.challengeId || "");
-      if (!qrsig) throw new Error("缺少登录挑战 ID");
+      var challengeId = String(args.challengeId || "");
+      if (!challengeId) throw new Error("缺少登录挑战 ID");
+      if (challengeId.indexOf("wx:") === 0) {
+        var wxUuid = challengeId.slice(3);
+        var wxWaiting = { id: challengeId, methodId: "wxqr", status: "waiting" };
+        return wxPollOnce(wxUuid).then(function (result) {
+          if (result.status === "scanned" || result.status === "expired") {
+            return { id: challengeId, methodId: "wxqr", status: result.status };
+          }
+          if (result.status === "failed") {
+            return { id: challengeId, methodId: "wxqr", status: "failed", message: result.message || "" };
+          }
+          if (result.status === "success") {
+            if (!result.code) {
+              return { id: challengeId, methodId: "wxqr", status: "failed", message: "微信登录响应缺少 code" };
+            }
+            return wxExchangeCode(result.code).then(function (profile) {
+              return { id: challengeId, methodId: "wxqr", status: "success", account: profile };
+            }, function (error) {
+              return {
+                id: challengeId, methodId: "wxqr", status: "failed",
+                message: String(error && error.message || error)
+              };
+            });
+          }
+          return wxWaiting;
+        }, function () { return wxWaiting; });
+      }
+      var qrsig = challengeId;
       var waiting = { id: qrsig, methodId: "qqqr", status: "waiting" };
       return qqPollOnce(qrsig).then(function (result) {
         if (result.status === "scanned" || result.status === "expired") {
@@ -1893,6 +2487,339 @@ function login(args) {
   }
 }
 
+// ---- 歌曲评论 --------------------------------------------------------------
+
+var MAX_QQ_COMMENT_IMAGES = 9;
+var MAX_QQ_NESTED_REPLIES = 20;
+
+function httpsUrl(url) {
+  var value = String(url || "").trim();
+  if (!value) return "";
+  if (value.indexOf("//") === 0) value = "https:" + value;
+  else if (value.indexOf("http://") === 0) value = "https://" + value.slice(7);
+  return value.indexOf("https://") === 0 ? value : "";
+}
+
+function httpsAvatar(url) {
+  return httpsUrl(url);
+}
+
+function pushQqImage(out, seen, rawUrl) {
+  if (out.length >= MAX_QQ_COMMENT_IMAGES) return;
+  var url = httpsUrl(rawUrl);
+  if (!url || seen[url]) return;
+  seen[url] = true;
+  out.push(url);
+}
+
+function qqImageUrlFromEntry(entry) {
+  if (!entry) return "";
+  if (typeof entry === "string") return entry;
+  if (typeof entry === "object") {
+    var direct = entry.OriginUrl || entry.originUrl || entry.PicUrl || entry.picUrl
+      || entry.pic_url || entry.Url || entry.url || entry.MiddleUrl || entry.middleUrl
+      || entry.SmallUrl || entry.smallUrl;
+    if (typeof direct === "string" && direct.trim()) return direct;
+  }
+  return "";
+}
+
+function collectQqImages(out, seen, field) {
+  if (!field || out.length >= MAX_QQ_COMMENT_IMAGES) return;
+  if (Object.prototype.toString.call(field) === "[object Array]") {
+    for (var i = 0; i < field.length && out.length < MAX_QQ_COMMENT_IMAGES; i++) {
+      pushQqImage(out, seen, qqImageUrlFromEntry(field[i]));
+    }
+    return;
+  }
+  pushQqImage(out, seen, qqImageUrlFromEntry(field));
+}
+
+function normalizeQqCommentText(raw) {
+  return String(raw || "").replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").trim();
+}
+
+function extractQqCommentImages(c) {
+  if (!c || typeof c !== "object") return [];
+  var out = [];
+  var seen = {};
+  collectQqImages(out, seen, c.PicList);
+  collectQqImages(out, seen, c.ImgList);
+  collectQqImages(out, seen, c.Images);
+  collectQqImages(out, seen, c.Pic);
+  collectQqImages(out, seen, c.PicUrl);
+  collectQqImages(out, seen, c.pic_url);
+  collectQqImages(out, seen, c.EmoPic);
+  return out;
+}
+
+function mapQqComment(c, allowNestedReplies) {
+  if (!c || typeof c !== "object") return null;
+  var images = extractQqCommentImages(c);
+  var text = normalizeQqCommentText(c.Content);
+  if (!text && !images.length) return null;
+  var rawPub = Number(c.PubTime || 0);
+  var timeMs = rawPub > 0 ? (rawPub > 1e12 ? rawPub : rawPub * 1000) : 0;
+  var replied = Object.prototype.toString.call(c.RepliedComments) === "[object Array]"
+    && c.RepliedComments.length ? (c.RepliedComments[0] || {}) : null;
+  var likes = Number(c.PraiseNum || 0);
+  var nest = allowNestedReplies !== false;
+  var rawSubs = nest && Object.prototype.toString.call(c.SubComments) === "[object Array]"
+    ? c.SubComments : [];
+  var replies = [];
+  for (var i = 0; i < rawSubs.length && replies.length < MAX_QQ_NESTED_REPLIES; i++) {
+    var mappedReply = mapQqComment(rawSubs[i], false);
+    if (mappedReply) replies.push(mappedReply);
+  }
+  var rawReplyCount = Number(c.ReplyCnt || c.SubCommentCount || c.SubCommentNum || c.ReplyNum || 0);
+  var replyCount = Math.max(0, isFinite(rawReplyCount) ? rawReplyCount : 0, replies.length);
+  return {
+    id: String((c.CmId || c.CommentId || c.SeqNo) || ""),
+    author: String(c.Nick || ""),
+    avatarUrl: httpsAvatar(c.Avatar),
+    content: text || "[图片]",
+    timeMs: timeMs,
+    timeText: "",
+    likeCount: likes > 0 ? likes : 0,
+    liked: Number(c.IsPraised || 0) === 1,
+    ipLocation: String(c.Location || ""),
+    replyToAuthor: replied ? String(replied.Nick || "") : "",
+    replyToContent: replied ? normalizeQqCommentText(replied.Content) : "",
+    replyCount: replyCount,
+    replies: replies,
+    images: images
+  };
+}
+
+function songComments(args) {
+  var mid = String((args && args.id) || "");
+  if (!mid) {
+    return Promise.resolve({ items: [], nextCursor: "", totalCount: 0, supportsLatest: true });
+  }
+  var sort = args && args.sort === "latest" ? "latest" : "hot";
+  var limit = Math.max(1, Math.min(100, Number((args && args.limit) || 20)));
+  var cursorRaw = String((args && args.cursor) || "");
+  var sep = cursorRaw.indexOf("|");
+  var pageNum = sep >= 0 ? (parseInt(cursorRaw.slice(0, sep), 10) || 0) : (parseInt(cursorRaw, 10) || 0);
+  var lastSeqNo = sep >= 0 ? cursorRaw.slice(sep + 1) : "";
+
+  return songNumericId(mid).then(function (songId) {
+    var param = {
+      BizType: 1,
+      BizId: String(songId),
+      LastCommentSeqNo: lastSeqNo,
+      PageSize: limit,
+      PageNum: pageNum,
+      PicEnable: 1
+    };
+    var method;
+    if (sort === "latest") {
+      method = "GetNewCommentList";
+      param.HashTagID = "";
+    } else {
+      method = "GetHotCommentList";
+      param.HotType = 1;
+      param.WithAirborne = 0;
+    }
+    return musicu({
+      req: {
+        module: "music.globalComment.CommentRead",
+        method: method,
+        param: param
+      }
+    }).then(function (body) {
+      var req = (body || {}).req || {};
+      if (Number(req.code || 0) !== 0) {
+        throw new Error("获取评论失败(" + req.code + ")");
+      }
+      var cl = ((req.data || {}).CommentList) || {};
+      var raw = cl.Comments || [];
+      var items = [];
+      for (var i = 0; i < raw.length; i++) {
+        var mapped = mapQqComment(raw[i], true);
+        if (mapped) items.push(mapped);
+      }
+      var nextSeq = raw.length ? String((raw[raw.length - 1] || {}).SeqNo || "") : "";
+      var hasMore = Number(cl.HasMore || 0) === 1 && raw.length > 0;
+      var totalCount = (cl.Total !== undefined && cl.Total !== null) ? Number(cl.Total) : -1;
+      return {
+        items: items,
+        nextCursor: hasMore ? (String(pageNum + 1) + "|" + nextSeq) : "",
+        totalCount: totalCount,
+        supportsLatest: true
+      };
+    });
+  });
+}
+
+function songCommentReplies(args) {
+  var mid = String((args && args.id) || "");
+  var commentId = String((args && args.commentId) || "").trim();
+  if (!mid || !commentId) {
+    return Promise.resolve({ items: [], nextCursor: "", totalCount: 0, supportsLatest: false });
+  }
+  var limit = Math.max(1, Math.min(100, Number((args && args.limit) || 20)));
+  var cursorRaw = String((args && args.cursor) || "");
+  var parts = cursorRaw ? cursorRaw.split("|") : [];
+  var pageNum = parseInt(parts[0] || "0", 10) || 0;
+  var lastSeqNo = parts.length > 1 ? String(parts[1] || "") : "";
+  var lastRankScore = parts.length > 2 ? String(parts[2] || "") : "";
+
+  return songNumericId(mid).then(function (songId) {
+    return musicu({
+      req: {
+        module: "music.globalComment.CommentRead",
+        method: "GetReplyCommentList",
+        param: {
+          BizType: 1,
+          BizId: String(songId),
+          RootCmId: commentId,
+          LastCommentSeqNo: lastSeqNo,
+          PageSize: limit,
+          LastRankScore: lastRankScore,
+          RankType: 1,
+          PicEnable: 1,
+          PageNum: pageNum
+        }
+      }
+    }).then(function (body) {
+      var req = (body || {}).req || {};
+      if (Number(req.code || 0) !== 0) {
+        throw new Error("获取评论回复失败(" + req.code + ")");
+      }
+      var data = req.data || {};
+      var cl = data.CommentList || data;
+      var raw = cl.Comments || data.SubComments || [];
+      var items = [];
+      for (var i = 0; i < raw.length; i++) {
+        var mapped = mapQqComment(raw[i], false);
+        if (mapped) items.push(mapped);
+      }
+      var lastItem = raw.length ? (raw[raw.length - 1] || {}) : {};
+      var nextSeq = String(lastItem.SeqNo || "");
+      var nextRankScore = (lastItem.RankScore !== undefined && lastItem.RankScore !== null)
+        ? String(lastItem.RankScore) : "";
+      var hasMore = Number(cl.HasMore || 0) === 1 && raw.length > 0;
+      var totalCount = (cl.Total !== undefined && cl.Total !== null && Number(cl.Total) > 0)
+        ? Number(cl.Total) : -1;
+      return {
+        items: items,
+        nextCursor: hasMore ? (String(pageNum + 1) + "|" + nextSeq + "|" + nextRankScore) : "",
+        totalCount: totalCount,
+        supportsLatest: false
+      };
+    });
+  });
+}
+
+function commentAuthRejected(body) {
+  var req = (body || {}).req || {};
+  var data = req.data || {};
+  return Number(req.code || 0) === 1000 || Number(data.code || 0) === 1000;
+}
+
+// Try the Android write profile first, then desktop, then the web profile;
+// stop at the first one the server does not answer with the auth code 1000.
+function musicuWrite(entries) {
+  var profiles = [WRITE_COMM, DESKTOP_COMM, null];
+  var tried = [];
+  function attempt(i) {
+    return musicu(entries, profiles[i]).then(function (body) {
+      tried.push(profiles[i] === null ? "web" : String(profiles[i]));
+      if (commentAuthRejected(body) && i + 1 < profiles.length) return attempt(i + 1);
+      if (body && typeof body === "object") body.__tried = tried.join(">");
+      return body;
+    });
+  }
+  return attempt(0);
+}
+
+function commentAuthError(body, hasKey) {
+  if (!hasKey) return new Error("请先登录 QQ 音乐");
+  var req = (body || {}).req || {};
+  return new Error("QQ 音乐拒绝了评论操作(code=" + (req.code || (req.data || {}).code) +
+    ", " + ((body || {}).__tried || "") + ")，请到设置重新登录 QQ 音乐后重试");
+}
+
+function songCommentPost(args) {
+  var mid = String((args && args.id) || "");
+  var content = String((args && args.content) || "").trim();
+  var replyToCommentId = String((args && args.replyToCommentId) || "").trim();
+  if (!mid || !content) {
+    return Promise.reject(new Error("评论内容不能为空"));
+  }
+  return songNumericId(mid).then(function (songId) {
+    var param = {
+      Content: content,
+      BizType: 1,
+      BizId: String(songId),
+      BizSubType: 2
+    };
+    if (replyToCommentId) {
+      param.RepliedCmId = replyToCommentId;
+    }
+    return musicuWrite({
+      req: {
+        module: "music.globalComment.CommentWriteServer",
+        method: "AddComment",
+        param: param
+      }
+    }).then(function (body) {
+      var req = (body || {}).req || {};
+      var data = req.data || {};
+      var code = Number(req.code || 0);
+      var dataCode = Number(data.code || 0);
+      if (code === 1000 || dataCode === 1000) {
+        return loadCookies().then(function (cookies) {
+          throw commentAuthError(body, !!musicKey(cookies));
+        });
+      }
+      if (code === 10009 || dataCode === 10009) {
+        throw new Error("发表评论触发安全验证，请稍后再试");
+      }
+      if (code !== 0 || dataCode !== 0) {
+        throw new Error("发表评论失败(" + (code !== 0 ? code : dataCode) + ")");
+      }
+      return { success: true };
+    });
+  });
+}
+
+function songCommentLike(args) {
+  var commentId = String((args && args.commentId) || "").trim();
+  var liked = !(args && args.liked === false);
+  if (!commentId) {
+    return Promise.reject(new Error("评论参数无效"));
+  }
+  return musicuWrite({
+    req: {
+      module: "music.globalComment.CommentWrite",
+      method: "PraiseComment",
+      param: {
+        "new_": liked ? 1 : 0,
+        CmId: commentId,
+        Type: 1,
+        IMEI: "",
+        Ext: ""
+      }
+    }
+  }).then(function (body) {
+    var req = (body || {}).req || {};
+    var data = req.data || {};
+    var code = Number(req.code || 0);
+    var dataCode = Number(data.code || 0);
+    if (code === 1000 || dataCode === 1000) {
+      return loadCookies().then(function (cookies) {
+        throw commentAuthError(body, !!musicKey(cookies));
+      });
+    }
+    if (code !== 0 || dataCode !== 0) {
+      throw new Error("点赞失败(" + (code !== 0 ? code : dataCode) + ")");
+    }
+    return true;
+  });
+}
+
 // ---- 导出 ------------------------------------------------------------------
 
 module.exports = {
@@ -1905,11 +2832,16 @@ module.exports = {
     playlistDetails: playlistDetails,
     albumDetails: albumDetails,
     artistDetails: artistDetails,
+    artistSongs: artistSongs,
     home: home,
     recent: recent,
     userPlaylists: userPlaylists,
     resolveStream: resolveStream,
     lyrics: lyrics,
+    songComments: songComments,
+    songCommentReplies: songCommentReplies,
+    songCommentPost: songCommentPost,
+    songCommentLike: songCommentLike,
     account: account,
     login: login,
     like: like,
