@@ -2070,18 +2070,140 @@ function resolveStreamOnce(args) {
   });
 }
 
-function lyrics(args) {
-  var mid = String(args.id || "");
-  if (!mid) return Promise.resolve({ assets: [] });
+var BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function decodeBase64Utf8(input) {
+  var clean = String(input || "")
+    .replace(/\s+/g, "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  if (!clean) return "";
+  var bytes = [];
+  for (var i = 0; i < clean.length; i += 4) {
+    var c1 = BASE64_CHARS.indexOf(clean.charAt(i));
+    var c2 = i + 1 < clean.length ? BASE64_CHARS.indexOf(clean.charAt(i + 1)) : -1;
+    if (c1 < 0 || c2 < 0) break;
+    bytes.push((c1 << 2) | (c2 >> 4));
+    var ch3 = i + 2 < clean.length ? clean.charAt(i + 2) : "=";
+    var c3 = ch3 === "=" ? -1 : BASE64_CHARS.indexOf(ch3);
+    if (c3 >= 0) {
+      bytes.push(((c2 & 15) << 4) | (c3 >> 2));
+      var ch4 = i + 3 < clean.length ? clean.charAt(i + 3) : "=";
+      var c4 = ch4 === "=" ? -1 : BASE64_CHARS.indexOf(ch4);
+      if (c4 >= 0) {
+        bytes.push(((c3 & 3) << 6) | c4);
+      }
+    }
+  }
+  var out = "";
+  var j = 0;
+  while (j < bytes.length) {
+    var b1 = bytes[j];
+    if (b1 < 0x80) {
+      out += String.fromCharCode(b1);
+      j += 1;
+    } else if ((b1 & 0xE0) === 0xC0 && j + 1 < bytes.length && (bytes[j + 1] & 0xC0) === 0x80) {
+      var cp2 = ((b1 & 0x1F) << 6) | (bytes[j + 1] & 0x3F);
+      out += cp2 >= 0x80 ? String.fromCharCode(cp2) : "\uFFFD";
+      j += 2;
+    } else if ((b1 & 0xF0) === 0xE0 && j + 2 < bytes.length
+        && (bytes[j + 1] & 0xC0) === 0x80 && (bytes[j + 2] & 0xC0) === 0x80) {
+      var cp3 = ((b1 & 0x0F) << 12) | ((bytes[j + 1] & 0x3F) << 6) | (bytes[j + 2] & 0x3F);
+      out += (cp3 >= 0x800 && (cp3 < 0xD800 || cp3 > 0xDFFF)) ? String.fromCharCode(cp3) : "\uFFFD";
+      j += 3;
+    } else if ((b1 & 0xF8) === 0xF0 && j + 3 < bytes.length
+        && (bytes[j + 1] & 0xC0) === 0x80 && (bytes[j + 2] & 0xC0) === 0x80
+        && (bytes[j + 3] & 0xC0) === 0x80) {
+      var cp4 = ((b1 & 0x07) << 18) | ((bytes[j + 1] & 0x3F) << 12)
+        | ((bytes[j + 2] & 0x3F) << 6) | (bytes[j + 3] & 0x3F);
+      if (cp4 >= 0x10000 && cp4 <= 0x10FFFF) {
+        var offset = cp4 - 0x10000;
+        out += String.fromCharCode(0xD800 + (offset >> 10), 0xDC00 + (offset & 0x3FF));
+      } else {
+        out += "\uFFFD";
+      }
+      j += 4;
+    } else {
+      out += "\uFFFD";
+      j += 1;
+    }
+  }
+  return out;
+}
+
+function decodeLyricField(raw) {
+  var text = String(raw || "");
+  if (!text || !text.replace(/\s+/g, "")) return "";
+  if (/^\s*\[/.test(text)) return decodeEntities(text);
+  return decodeEntities(decodeBase64Utf8(text));
+}
+
+function cleanTranslationLrc(raw) {
+  var text = String(raw || "");
+  if (!text) return "";
+  var lines = text.split(/\r\n|\r|\n/);
+  var kept = [];
+  var timedCount = 0;
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/^\uFEFF/, "").replace(/^\s+|\s+$/g, "");
+    if (!line) continue;
+    var rest = line;
+    var hasTime = false;
+    while (/^\[\d+:\d+(?:[.:]\d+)?\]/.test(rest)) {
+      hasTime = true;
+      rest = rest.replace(/^\[\d+:\d+(?:[.:]\d+)?\]/, "");
+    }
+    if (hasTime) {
+      var body = rest.replace(/^\s+|\s+$/g, "");
+      if (!body || body === "//") continue;
+      timedCount += 1;
+      kept.push(line);
+    } else {
+      kept.push(line);
+    }
+  }
+  return timedCount > 0 ? kept.join("\n") : "";
+}
+
+function buildLyricAssets(lyricText, transText) {
+  var assets = [];
+  var lyric = String(lyricText || "");
+  var trans = cleanTranslationLrc(transText);
+  if (lyric.replace(/\s+/g, "")) assets.push({ format: "lrc", role: "original", text: lyric });
+  if (trans) assets.push({ format: "lrc", role: "translation", text: trans });
+  return { assets: assets };
+}
+
+function legacyLyrics(mid) {
   return httpGetJson(SEARCH_HOST + "/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid="
     + encodeURIComponent(mid) + "&format=json&nobase64=1&g_tk=5381",
     REF_LYRIC, UA_MOBILE).then(function (body) {
-    var assets = [];
-    var lyric = String(body.lyric || "");
-    var trans = String(body.trans || "").replace(/\/\//g, "");
-    if (lyric) assets.push({ format: "lrc", role: "original", text: lyric });
-    if (trans) assets.push({ format: "lrc", role: "translation", text: trans });
-    return { assets: assets };
+    return buildLyricAssets(
+      decodeEntities(body && body.lyric ? body.lyric : ""),
+      decodeEntities(body && body.trans ? body.trans : "")
+    );
+  });
+}
+
+function lyrics(args) {
+  var mid = String((args && args.id) || "");
+  if (!mid) return Promise.resolve({ assets: [] });
+  return musicu({
+    lyric: {
+      module: "music.musichallSong.PlayLyricInfo",
+      method: "GetPlayLyricInfo",
+      param: { songMID: mid, trans: 1, roma: 0, qrc: 0, crypt: 0 }
+    }
+  }).then(function (body) {
+    var node = (body && body.lyric) || {};
+    var data = node.data || {};
+    var lyric = decodeLyricField(data.lyric);
+    var trans = decodeLyricField(data.trans);
+    var payload = buildLyricAssets(lyric, trans);
+    if (payload.assets.length > 0) return payload;
+    return legacyLyrics(mid);
+  }, function () {
+    return legacyLyrics(mid);
   });
 }
 
