@@ -290,6 +290,70 @@ var refreshing = null;
 var refreshedAt = 0;
 var refreshFailedAt = 0;
 
+function normalizeEpochSeconds(value) {
+  var n = Number(value || 0);
+  if (!isFinite(n) || n <= 0) return 0;
+  return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+}
+
+function sendLoginRefresh(loginType, param) {
+  var comm = {
+    format: "json", inCharset: "utf-8", outCharset: "utf-8", notice: 0,
+    tmeLoginType: loginType
+  };
+  Object.keys(ANDROID_COMM).forEach(function (k) { comm[k] = ANDROID_COMM[k]; });
+  return httpPostJson(MUSICU, {
+    comm: comm,
+    req: { module: "music.login.LoginServer", method: "Login", param: param }
+  }, REF_BASE);
+}
+
+function applyRenewedLogin(body, cookies, session, uin, loginType) {
+  var reqNode = body && body.req || {};
+  var data = reqNode.data || {};
+  var fresh = String(data.musickey || "");
+  if (!fresh) return Promise.resolve(false);
+  var rawId = String(data.str_musicid || data.musicid || uin).replace(/^[oO]0*/, "");
+  // Refuse a renewal that belongs to a different or anonymous account.
+  if (!rawId || rawId === "0" || rawId !== String(uin)) return Promise.resolve(false);
+  var updated = {};
+  Object.keys(cookies).forEach(function (k) { updated[k] = cookies[k]; });
+  updated.musickey = fresh;
+  updated.qm_keyst = fresh;
+  updated.qqmusic_key = fresh;
+  updated.uin = rawId;
+  updated.musicid = rawId;
+  updated.tmeLoginType = String(loginType);
+  if (loginType === 1) {
+    updated.wxuin = rawId;
+    if (data.openid) updated.wxopenid = String(data.openid);
+    if (data.refresh_token) updated.wxrefresh_token = String(data.refresh_token);
+    if (data.unionid) updated.wxunionid = String(data.unionid);
+  } else {
+    if (data.openid) updated.psrf_qqopenid = String(data.openid);
+    if (data.refresh_token) updated.psrf_qqrefresh_token = String(data.refresh_token);
+    if (data.access_token) updated.psrf_qqaccess_token = String(data.access_token);
+    if (data.expired_at) updated.psrf_access_token_expiresAt = String(data.expired_at);
+  }
+  if (data.refresh_key) updated.refresh_key = String(data.refresh_key);
+  var createdSec = normalizeEpochSeconds(data.musickeyCreateTime) || Math.floor(Date.now() / 1000);
+  updated.psrf_musickey_createtime = String(createdSec);
+  var nextSession = {};
+  Object.keys(session).forEach(function (k) { nextSession[k] = session[k]; });
+  nextSession.loginType = loginType;
+  if (data.openid) nextSession.openid = String(data.openid);
+  if (data.access_token) nextSession.accessToken = String(data.access_token);
+  if (data.refresh_token) nextSession.refreshToken = String(data.refresh_token);
+  if (data.refresh_key) nextSession.refreshKey = String(data.refresh_key);
+  if (data.unionid) nextSession.unionid = String(data.unionid);
+  if (data.expired_at) nextSession.expiredAt = Number(data.expired_at);
+  if (data.keyExpiresIn) nextSession.keyExpiresIn = Number(data.keyExpiresIn);
+  if (data.needRefreshKeyIn) nextSession.needRefreshKeyIn = Number(data.needRefreshKeyIn);
+  return call("credentials.put", { key: "cookies", value: JSON.stringify(updated) })
+    .then(function () { return saveSession(nextSession); })
+    .then(function () { return true; });
+}
+
 function refreshCredential(force) {
   var now = Date.now();
   if (refreshing) return refreshing;
@@ -302,82 +366,56 @@ function refreshCredential(force) {
     if (!key || uin === "0") return false;
     var loginType = inferLoginType(cookies, session);
     var refreshKey = String(session.refreshKey || cookies.refresh_key || "");
-    var param = loginType === 1
-      ? {
-          openid: String(cookies.wxopenid || session.openid || ""),
-          refresh_token: String(session.refreshToken || cookies.wxrefresh_token || ""),
-          str_musicid: String(uin), musickey: key,
-          unionid: String(session.unionid || cookies.wxunionid || ""),
-          refresh_key: refreshKey, loginMode: 2
-        }
-      : {
-          openid: String(cookies.psrf_qqopenid || session.openid || ""),
-          access_token: String(cookies.psrf_qqaccess_token || session.accessToken || ""),
-          refresh_token: String(cookies.psrf_qqrefresh_token || session.refreshToken || ""),
-          expired_in: Number(cookies.psrf_access_token_expiresAt || session.expiredAt || 0),
-          musicid: Number(uin), musickey: key,
-          refresh_key: refreshKey, loginMode: 2
-        };
-    var gtkValue = gtk(key);
-    var comm = {
-      format: "json", inCharset: "utf-8", outCharset: "utf-8", notice: 0,
-      tmeLoginType: loginType, uin: uin, qq: uin, authst: key,
-      g_tk: gtkValue, g_tk_new_20200303: gtkValue
-    };
-    // Never renew with missing OAuth/refresh material: the server answers an empty
-    // login with a brand-new anonymous account, which replaced the real one.
-    var hasMaterial = loginType === 1
-      ? !!(param.refresh_key || (param.openid && param.refresh_token))
-      : !!(param.refresh_key || (param.openid && (param.access_token || param.refresh_token)));
-    if (!hasMaterial) return false;
-    Object.keys(ANDROID_COMM).forEach(function (k) { comm[k] = ANDROID_COMM[k]; });
-    var cookieStr = cookieHeaderFromMap(cookies);
-    var headers = cookieStr ? { "Cookie": cookieStr } : null;
-    return httpPostJson(MUSICU, {
-      comm: comm,
-      req: { module: "music.login.LoginServer", method: "Login", param: param }
-    }, REF_BASE, headers).then(function (body) {
-      var reqNode = body && body.req || {};
-      var data = reqNode.data || {};
-      var fresh = String(data.musickey || "");
-      if (!fresh) return false;
-      var id = String(data.musicid || data.str_musicid || uin);
-      // Refuse a renewal that belongs to a different account.
-      if (id !== String(uin)) return false;
-      var updated = {};
-      Object.keys(cookies).forEach(function (k) { updated[k] = cookies[k]; });
-      updated.musickey = fresh;
-      updated.qm_keyst = fresh;
-      updated.qqmusic_key = fresh;
-      updated.uin = id;
-      updated.musicid = id;
-      updated.tmeLoginType = String(loginType);
-      if (loginType === 1) {
-        if (data.openid) updated.wxopenid = String(data.openid);
-        if (data.refresh_token) updated.wxrefresh_token = String(data.refresh_token);
-        if (data.unionid) updated.wxunionid = String(data.unionid);
-      } else {
-        if (data.openid) updated.psrf_qqopenid = String(data.openid);
-        if (data.refresh_token) updated.psrf_qqrefresh_token = String(data.refresh_token);
-        if (data.access_token) updated.psrf_qqaccess_token = String(data.access_token);
-        if (data.expired_at) updated.psrf_access_token_expiresAt = String(data.expired_at);
-      }
-      if (data.refresh_key) updated.refresh_key = String(data.refresh_key);
-      if (data.musickeyCreateTime) updated.psrf_musickey_createtime = String(data.musickeyCreateTime);
-      else updated.psrf_musickey_createtime = String(Math.floor(Date.now() / 1000));
-      var nextSession = {};
-      Object.keys(session).forEach(function (k) { nextSession[k] = session[k]; });
-      nextSession.loginType = loginType;
-      if (data.openid) nextSession.openid = String(data.openid);
-      if (data.access_token) nextSession.accessToken = String(data.access_token);
-      if (data.refresh_token) nextSession.refreshToken = String(data.refresh_token);
-      if (data.refresh_key) nextSession.refreshKey = String(data.refresh_key);
-      if (data.expired_at) nextSession.expiredAt = Number(data.expired_at);
-      if (data.keyExpiresIn) nextSession.keyExpiresIn = Number(data.keyExpiresIn);
-      if (data.needRefreshKeyIn) nextSession.needRefreshKeyIn = Number(data.needRefreshKeyIn);
-      return call("credentials.put", { key: "cookies", value: JSON.stringify(updated) })
-        .then(function () { return saveSession(nextSession); })
-        .then(function () { return true; });
+    var baseParam;
+    var hasPrimaryMaterial;
+    if (loginType === 1) {
+      var wxOpenid = String(cookies.wxopenid || session.openid || "");
+      var wxRefresh = String(session.refreshToken || cookies.wxrefresh_token || "");
+      var wxUnionid = String(session.unionid || cookies.wxunionid || "");
+      hasPrimaryMaterial = !!(wxOpenid && wxRefresh);
+      baseParam = {
+        openid: wxOpenid,
+        refresh_token: wxRefresh,
+        str_musicid: String(uin),
+        musickey: key,
+        unionid: wxUnionid,
+        loginMode: 2
+      };
+    } else {
+      var qqOpenid = String(cookies.psrf_qqopenid || session.openid || "");
+      var qqAccess = String(cookies.psrf_qqaccess_token || session.accessToken || "");
+      var qqRefresh = String(cookies.psrf_qqrefresh_token || session.refreshToken || "");
+      var qqExpiredIn = Number(cookies.psrf_access_token_expiresAt || session.expiredAt || 0);
+      hasPrimaryMaterial = !!(qqOpenid && (qqAccess || qqRefresh));
+      baseParam = {
+        openid: qqOpenid,
+        access_token: qqAccess,
+        refresh_token: qqRefresh,
+        expired_in: qqExpiredIn,
+        musicid: Number(uin),
+        musickey: key,
+        loginMode: 2
+      };
+    }
+    if (!hasPrimaryMaterial && !refreshKey) return false;
+
+    function tryWithRefreshKeyFallback() {
+      if (!refreshKey) return Promise.resolve(false);
+      var withKey = {};
+      Object.keys(baseParam).forEach(function (k) { withKey[k] = baseParam[k]; });
+      withKey.refresh_key = refreshKey;
+      return sendLoginRefresh(loginType, withKey).then(function (body) {
+        return applyRenewedLogin(body, cookies, session, uin, loginType);
+      }, function () { return false; });
+    }
+
+    if (!hasPrimaryMaterial) return tryWithRefreshKeyFallback();
+    return sendLoginRefresh(loginType, baseParam).then(function (body) {
+      return applyRenewedLogin(body, cookies, session, uin, loginType).then(function (ok) {
+        return ok ? true : tryWithRefreshKeyFallback();
+      });
+    }, function () {
+      return tryWithRefreshKeyFallback();
     });
   }).catch(function () {
     return false;
@@ -1985,8 +2023,11 @@ function resolveStream(args) {
   }).then(null, function (error) {
     if (!error || !error.staleKey) throw error;
     return refreshCredential(true).then(function (ok) {
-      if (!ok) throw error;
-      return resolveStreamOnce(args);
+      if (ok) return resolveStreamOnce(args);
+      if (error.authExpired) {
+        throw new Error("QQ 音乐登录态已过期，请到 设置 → 音源插件 → QQ音乐 用扫码重新登录");
+      }
+      throw error;
     });
   });
 }
@@ -1995,10 +2036,10 @@ function ensureFreshKey() {
   return Promise.all([loadCookies(), loadSession()]).then(function (both) {
     var cookies = both[0], session = both[1] || {};
     if (!musicKey(cookies)) return false;
-    var created = Number(cookies.psrf_musickey_createtime || 0);
+    var created = normalizeEpochSeconds(cookies.psrf_musickey_createtime);
     var nowSec = Math.floor(Date.now() / 1000);
     var refreshWindow = Number(session.needRefreshKeyIn || session.keyExpiresIn || 0);
-    var threshold = refreshWindow > 0 ? Math.min(refreshWindow, 6 * 3600) : 6 * 3600;
+    var threshold = refreshWindow > 0 ? Math.min(refreshWindow, 4 * 3600) : 4 * 3600;
     var stale = created > 0 ? (nowSec - created > threshold) : false;
     return stale ? refreshCredential(false) : false;
   }).then(null, function () { return false; });
@@ -2047,17 +2088,52 @@ function extractPlayableFromVkey(body, filenames) {
   return null;
 }
 
+function hasVkeyAuthError(body) {
+  if (!body || typeof body !== "object") return false;
+  var node = body.req_1 || {};
+  if (Number(node.code) === 1000) return true;
+  if (node.data && Number(node.data.retcode) === 104009) return true;
+  return needsRefresh(body);
+}
+
+function tryFetchVkeyFilenames(mid, filenames) {
+  var authExpired = false;
+  return fetchVkeyBody(mid, filenames, null).then(function (body) {
+    if (hasVkeyAuthError(body)) authExpired = true;
+    var found = extractPlayableFromVkey(body, filenames);
+    if (found) return { found: found, authExpired: authExpired };
+    return fetchVkeyBody(mid, filenames, WRITE_COMM).then(function (altBody) {
+      if (hasVkeyAuthError(altBody)) authExpired = true;
+      return { found: extractPlayableFromVkey(altBody, filenames), authExpired: authExpired };
+    }, function () {
+      return { found: null, authExpired: authExpired };
+    });
+  });
+}
+
+function fetchVkeyWithMediaMidFallback(mid, quality) {
+  var initialFilenames = streamFilenames(mid, quality);
+  return tryFetchVkeyFilenames(mid, initialFilenames).then(function (res) {
+    if (res.found || mediaMidCache[mid]) return res;
+    return songDetails({ ids: [mid] }).then(function () {
+      var updatedMediaMid = mediaMidCache[mid] || "";
+      if (!updatedMediaMid || updatedMediaMid === mid) return res;
+      var retryFilenames = streamFilenames(mid, quality);
+      return tryFetchVkeyFilenames(mid, retryFilenames).then(function (retryRes) {
+        return {
+          found: retryRes.found,
+          authExpired: res.authExpired || retryRes.authExpired
+        };
+      });
+    }, function () { return res; });
+  });
+}
+
 function resolveStreamOnce(args) {
   var mid = String(args.id || "");
   if (!mid) throw new Error("缺少歌曲 ID");
-  var filenames = streamFilenames(mid, args.quality);
-  return fetchVkeyBody(mid, filenames, null).then(function (body) {
-    var found = extractPlayableFromVkey(body, filenames);
-    if (found) return found;
-    return fetchVkeyBody(mid, filenames, WRITE_COMM).then(function (altBody) {
-      return extractPlayableFromVkey(altBody, filenames);
-    }, function () { return null; });
-  }).then(function (found) {
+  return fetchVkeyWithMediaMidFallback(mid, args.quality).then(function (res) {
+    var found = res && res.found;
     if (found) {
       return {
         url: found.host + found.purl,
@@ -2070,10 +2146,17 @@ function resolveStreamOnce(args) {
     }
     return loadCookies().then(function (cookies) {
       var hasKey = !!musicKey(cookies);
-      var failure = new Error(hasKey
-        ? "歌曲暂无可用播放地址（可能是 VIP 歌曲或无版权）"
-        : "需要登录：请到 设置 → 音源插件 → QQ音乐 登录后播放");
+      var msg;
+      if (!hasKey) {
+        msg = "需要登录：请到 设置 → 音源插件 → QQ音乐 登录后播放";
+      } else if (res && res.authExpired) {
+        msg = "QQ 音乐登录态已过期，请到 设置 → 音源插件 → QQ音乐 重新登录";
+      } else {
+        msg = "歌曲暂无可用播放地址（可能是 VIP 歌曲、登录态失效或无版权）";
+      }
+      var failure = new Error(msg);
       failure.staleKey = hasKey;
+      failure.authExpired = !!(res && res.authExpired);
       throw failure;
     });
   }, function (error) {
@@ -2413,11 +2496,14 @@ function qqExchangeCode(code) {
   }, REF_BASE).then(function (body) {
     var data = body.req_1 && body.req_1.data || {};
     var key = String(data.musickey || "");
-    var id = String(data.musicid || data.str_musicid || data.uin || "");
+    var id = String(data.str_musicid || data.musicid || data.uin || "");
     if (!key || !id) throw new Error("QQ 登录未返回有效凭据");
+    var loginType = Number(data.loginType || (key.indexOf("W_X") === 0 ? 1 : 2));
+    var createdSec = normalizeEpochSeconds(data.musickeyCreateTime) || Math.floor(Date.now() / 1000);
     var cookies = {
       uin: id, musicid: id, musickey: key, qqmusic_key: key, qm_keyst: key,
-      psrf_musickey_createtime: String(data.musickeyCreateTime || Math.floor(Date.now() / 1000))
+      tmeLoginType: String(loginType),
+      psrf_musickey_createtime: String(createdSec)
     };
     // Keep the OAuth/refresh material musickey renewal needs (refreshCredential).
     if (data.openid) cookies.psrf_qqopenid = String(data.openid);
@@ -2510,11 +2596,12 @@ function wxExchangeCode(code) {
     var key = String(data.musickey || "");
     var id = String(data.str_musicid || data.musicid || data.uin || "");
     if (!key || !id) throw new Error("微信登录未返回有效凭据");
+    var createdSec = normalizeEpochSeconds(data.musickeyCreateTime) || Math.floor(Date.now() / 1000);
     var cookies = {
       uin: id, musicid: id, wxuin: id,
       musickey: key, qqmusic_key: key, qm_keyst: key,
       tmeLoginType: "1",
-      psrf_musickey_createtime: String(data.musickeyCreateTime || Math.floor(Date.now() / 1000))
+      psrf_musickey_createtime: String(createdSec)
     };
     if (data.openid) cookies.wxopenid = String(data.openid);
     if (data.refresh_token) cookies.wxrefresh_token = String(data.refresh_token);
@@ -2647,6 +2734,9 @@ function login(args) {
           methodId: args.methodId, status: "failed",
           message: "Cookie 中找不到 musickey/qm_keyst/qqmusic_key"
         };
+      }
+      if (!parsed.psrf_musickey_createtime) {
+        parsed.psrf_musickey_createtime = String(Math.floor(Date.now() / 1000));
       }
       return call("credentials.put", { key: "cookies", value: JSON.stringify(parsed) })
         .then(function () { return call("credentials.delete", { key: "session" }); },
